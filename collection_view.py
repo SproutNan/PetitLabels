@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import time
+import zipfile
 
 import cv2
 import numpy as np
@@ -82,18 +83,71 @@ def _features(crops):
     return f.reshape(len(f),-1)
 
 
+class BudPalette:
+    """Find the parts that change colour among buds of the same species."""
+    def __init__(self,ids,tiles):
+        self.ids=ids
+        family=tiles[ids].astype(np.float32)
+        # Similar stems and leaves have little variance. Weight the most
+        # distinctive pixels and keep the number and label bands out.
+        weight=family.var(axis=0).max(axis=2)
+        weight[:3]=0
+        weight[22:]=0
+        y,x=np.where(weight>weight.max()*.14)
+        w=weight[y,x]
+        self.scale=(w/np.linalg.norm(w))[:,None]
+        bank=(family[:,y,x]*self.scale).reshape(len(ids),-1)
+        self.bank=bank.T.copy()
+        self.energy=np.square(bank).sum(1)
+        # Test all integer displacements within four pixels in one pass.
+        dy,dx=np.mgrid[-4:5,-4:5].reshape(2,81,1)
+        self.samples={}
+        for side in (55,69):
+            yy=(4.5+(y+.5)*side/32+dy).astype(np.float32)
+            xx=(4.5+(x+.5)*side/32+dx).astype(np.float32)
+            self.samples[side]=cv2.convertMaps(xx,yy,cv2.CV_16SC2)
+
+    def match(self,view,slot,build):
+        x,y,bg=slot
+        side=69 if build else 55
+        # Keep the native pixels here. Interpolate only once at the
+        # subpixel positions of the high-variance parts of the bud.
+        tile=cv2.getRectSubPix(view,(side+10,side+10),(int(x),int(y)))
+        if not build or not np.array_equal(bg,BASE):
+            tint=bg.astype(float)
+            tile[cv2.inRange(tile,tint-14,tint+14)!=0]=BASE
+        blurred=cv2.GaussianBlur(tile,(5,5),.45 if build else .35)
+        samples=cv2.remap(blurred,*self.samples[side],cv2.INTER_LINEAR)
+        f=(samples*self.scale).reshape(len(samples),-1)
+        squared=np.square(f).sum(1)[:,None]+self.energy-2*(f@self.bank)
+        errors=np.sqrt(np.maximum(0,squared.min(0)))
+        a,b=errors.argsort()[:2]
+        if errors[a]<=40 and errors[b]-errors[a]>=4:
+            return self.ids[a]
+        return None
+
+
 class Flowers:
     def __init__(self,data):
         with np.load(data/'flower_inventory.npz',allow_pickle=False) as atlas:
             self.names=[]
             self.colors={}
+            families={}
             for name in atlas['names'].tolist():
-                color=next((v for prefix,v in SWATCHES.items() if name.startswith(prefix)),None)
+                prefix=next((p for p in SWATCHES if name.startswith(p)),'')
+                color=SWATCHES.get(prefix)
+                species=name[len(prefix):] or name
+                families.setdefault(species,[]).append(len(self.names))
                 for stage in (('苞' if name.endswith('冰凌花') else '花苞'),'株'):
                     self.names.append(name+stage)
                     if color:
                         self.colors[name+stage]=color
             self.tiles=atlas['icons']
+            self.buds={}
+            for group in families.values():
+                if len(group)>1:
+                    palette=BudPalette(group,self.tiles)
+                    self.buds.update(dict.fromkeys(group,palette))
             f=_features(self.tiles)
             self.bank=f.T.copy()
             self.energy=np.square(f).sum(1)
@@ -145,7 +199,13 @@ class Flowers:
         result={}
         for i,(a,b) in enumerate(top):
             value=scores[i,a]
-            if value>=.87 and value-scores[i,b]>.014:
+            if value>=.74 and a in self.buds:
+                # The whole silhouette selects the species. Only resolve a
+                # colour if its bud pattern and overall shape both agree.
+                bud=self.buds[a].match(view,slots[i],build)
+                if bud is not None and scores[i,bud]>=.71:
+                    result[i]=self.names[bud],max(.9,scores[i,bud])
+            elif value>=.87 and value-scores[i,b]>.014:
                 result[i]=self.plant_names[a],value
             elif value>=.74 and a<len(self.names):
                 flower=self.identify(view,*slots[i],build)
@@ -216,6 +276,14 @@ class Quantities:
         # Only dark digits surrounded by a pale stroke qualify. A stack of one
         # has no glyph in the bag. If there is an ambiguous mark, skip it.
         roi=view[y+7:y+27,x+7:x+30]
+        qty=self._bag_digits(roi)
+        if qty is None and view.shape[0]>720:
+            # Small native-height captures can have fragmented outlines.
+            # Retry only unresolved glyphs using the same digit safeguards.
+            qty=self._bag_digits(cv2.GaussianBlur(roi,(3,3),.45))
+        return qty
+
+    def _bag_digits(self,roi):
         mask=_mask(roi,(33,45,60),(106,120,140))
         parts=_boxes(mask)
         parts=[(l,t,w,h) for l,t,w,h in parts if l>=2 and 2<=t<=9 and 3<=w<=8 and 7<=h<=11]
@@ -233,16 +301,113 @@ class Quantities:
             if l0+w0/2>10 or l+w/2<13:
                 return None
         else:
+            # A lone digit sits closer to the centre. In the units column of
+            # a pair a broken tens glyph must never turn 24 into 4.
+            if l+w/2>=15:
+                return None
             l0=l
         if t+h>=19 or (gray[t+h:t+h+2,l0:l+w]>175).mean()<.45:
             return None
-        if all(ww<=4 for _,_,ww,_ in parts[-2:]) and pair:
-            return 11
+        # Narrow pairs can be 11 or 17 after scaling. Read both glyphs.
         patch=roi[t-2:t+h+2,max(0,l0-2):l+w+2]
         text=self.ocr.read(patch)
+        if not text and pair:
+            # A dark envelope edge sometimes enters the two-pixel border.
+            # Preserve both glyphs, reducing only the padding on a retry.
+            text=self.ocr.read(roi[t-1:t+h+1,l0-1:l+w+1])
         if text.isdecimal() and len(text)==(2 if pair else 1) and not text.startswith('0'):
             return int(text)
         return None
+
+
+class CropPlants:
+    """Secondary lookup for unrecognised live plants, never seed counts."""
+    def __init__(self,pack):
+        self.pack=pack
+        self.refs=None
+
+    def identify(self,view,x,y,bg):
+        if self.refs is None:
+            if self.pack is None:
+                return None
+            try:
+                with np.load(self.pack,allow_pickle=False) as atlas:
+                    self.names=atlas['names'].tolist()
+                    icons=atlas['icons'].astype(np.float32)
+            except (OSError,ValueError,KeyError,EOFError,zipfile.BadZipFile):
+                self.pack=None
+                return None
+            if len(self.names)<2 or icons.shape!=(len(self.names),48,48,4):
+                self.pack=None
+                return None
+            alpha=icons[:,:,:,3:]/255
+            rgb=icons[:,:,:,:3]*alpha+BASE*(1-alpha)
+            self.refs=np.stack([self.core(t) for t in rgb.astype(np.uint8)])
+        # Use the plant silhouette and fruit together, excluding the label,
+        # lower right quantity and colour of the rarity disc.
+        tint=bg.astype(float)
+        patch=cv2.getRectSubPix(view,(60,60),(x-.5,y-.5))
+        patch[cv2.inRange(patch,tint-14,tint+14)!=0]=BASE
+        tests=np.stack([self.core(patch[i:i+54,j:j+54])
+                        for i in (2,3,4) for j in (2,3,4)])
+        distances,ids=cv2.batchDistance(tests,self.refs,cv2.CV_32F,normType=cv2.NORM_L1,K=2)
+        errors=np.full(len(self.names),np.inf)
+        np.minimum.at(errors,ids,distances/self.refs.shape[1])
+        a,b=errors.argsort()[:2]
+        if errors[a]<12 and errors[b]-errors[a]>4:
+            return self.names[a]
+        return None
+
+    @staticmethod
+    def core(tile):
+        sample=cv2.resize(tile,(26,26),interpolation=cv2.INTER_AREA)[3:23,4:22]
+        sample[16:,12:]=0
+        return sample.flatten()
+
+
+class Seeds:
+    """Read the emblem independently of the nearly identical bag or envelope."""
+    def __init__(self,pack):
+        self.names=[]
+        if not pack.is_file():
+            return
+        with np.load(pack,allow_pickle=False) as atlas:
+            self.names=atlas['names'].tolist()
+            icons=atlas['icons'].astype(np.float32)
+        alpha=icons[:,:,:,3:]/255
+        tiles=(icons[:,:,:,:3]*alpha+np.float32([196,202,203])*(1-alpha)).astype(np.uint8)
+        self.refs=np.stack([cv2.resize(t,(54,54)) for t in tiles])
+        self.emblems=self.refs[:,19:39,17:37].reshape(len(tiles),-1).copy()
+
+    def identify(self,view,slots):
+        if not self.names:
+            return {}
+        cells=[i for i,(_,_,bg) in enumerate(slots) if bg[1]>185 and bg[0]>165]
+        if not cells:
+            return {}
+        tiles=[]
+        for n in cells:
+            x,y,_=slots[n]
+            tiles.append(view[int(y)-30:int(y)+30,int(x)-30:int(x)+30])
+        tiles=np.stack(tiles)
+        # Search +/- 3 px for the badge. The count and the previous label
+        # must not influence either the identity or the runner-up margin.
+        tests=np.stack([tiles[:,19+j:39+j,17+i:37+i] for j in range(7) for i in range(7)],axis=1)
+        width=self.emblems.shape[1]
+        distance,index=cv2.batchDistance(tests.reshape(-1,width),self.emblems,cv2.CV_32F,
+                                       normType=cv2.NORM_L1,K=2)
+        found={}
+        for n,(errors,ids) in enumerate(zip(distance.reshape(len(cells),-1),index.reshape(len(cells),-1))):
+            best=errors.argmin()
+            choice=ids[best]
+            if errors[best]>18*width or errors[ids!=choice].min()-errors[best]<3*width:
+                continue
+            j,i=divmod(int(best)//2,7)
+            # Reject unrelated items even if a small part resembles the badge.
+            actual=tiles[n,j+7:j+38,i+7:i+47]
+            if cv2.absdiff(actual,self.refs[choice,7:38,7:47]).mean()<28:
+                found[cells[n]]=self.names[choice]
+        return found
 
 
 class LocalOCR:
@@ -304,11 +469,69 @@ def shop_areas(view):
     return (view[493:520,c-263:c-213],view[top-3:top+h+3,left-3:left+w+3],left+w//2,top-18)
 
 
+class GardenShop:
+    """Glen's gardening grid. Only the bag can supply quantities."""
+    def __init__(self,ocr):
+        self.ocr=ocr
+        self.tab_key=None
+        self.active=False
+        self.titles={}
+
+    @staticmethod
+    def selected(view):
+        # The right end of the active underline fits into the idle probe.
+        bar=view[116:122,-269:-205]
+        gap=view[116:122,-191:-148]
+        ivory=lambda patch: cv2.countNonZero(_mask(patch,(192,227,235),(243,255,255)))
+        return ivory(bar)>310 and ivory(gap)<100
+
+    def cards(self,view,known):
+        if not known or not self.selected(view):
+            return '-'
+        tab=view[81:109,-321:-234]
+        key=tab.tobytes()
+        if self.tab_key!=key:
+            self.tab_key=key
+            self.active=self.ocr.read(tab)=='缤纷园艺'
+        if not self.active:
+            return '-'
+        result=['N']
+        for offset in (613,451,289,128):
+            x=view.shape[1]-offset
+            # An available card has a light nameplate above a dark price
+            # band. Locate that edge afresh, even in mid-scroll. Dimmed
+            # sold-out cards fail the light test. Never OCR the price.
+            side=view[130:700,x+53:x+57,2].mean(axis=1)
+            edges=np.flatnonzero((side[:-2]>210)&(side[1:-1]>=150)&(side[2:]<150))+132
+            for y in edges:
+                if y<182 or y>692 or side[y-130:y-124].mean()>102:
+                    continue
+                patch=view[y-23:y-2,x-58:x+58]
+                if patch[:,:5,2].mean()<210 or patch[:,-5:,2].mean()<210:
+                    continue
+                ink=_mask(patch,(15,30,35),(145,155,165))
+                l,t,w,h=cv2.boundingRect(ink)
+                if not (38<=w<=110 and 10<=h<=17 and abs(l+w/2-58)<4):
+                    continue
+                title=patch[:,max(0,l-5):l+w+5]
+                key=title.tobytes()
+                if key not in self.titles:
+                    if len(self.titles)>=96:
+                        self.titles.pop(next(iter(self.titles)))
+                    self.titles[key]=self.ocr.read(title)
+                name=self.titles[key]
+                count=known.get(name)
+                if name.endswith('种子') and count and count>0:
+                    result.append(f'{x},{y-36},【已拥有：{count}】')
+        return '|'.join(result)
+
+
 class Collection:
     """Last confirmed positive observations. A scan is never a complete inventory."""
     def __init__(self,root,filename=None,seed=None):
         self.path=filename
         self.ocr=LocalOCR(root)
+        self.garden=GardenShop(self.ocr)
         self.counts=Quantities(root/'resource/data',self.ocr)
         self.known={}
         self.shop_key=None

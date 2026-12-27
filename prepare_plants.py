@@ -49,12 +49,18 @@ def locate(names):
     return urls
 
 
-def build(cache,output):
+def build(cache,output,seeds=False,crops=False):
     cache.mkdir(parents=True,exist_ok=True)
     index=cache/'sources.json'
-    urls=json.loads(index.read_text('utf8')) if index.exists() else locate(NAMES)
-    if index.exists() and set(NAMES)-urls.keys():
-        urls.update(locate(sorted(set(NAMES)-urls.keys())))
+    if seeds or crops:
+        manifest='crop_icons.json' if crops else 'seed_icons.json'
+        urls=json.loads(Path(__file__).with_name(manifest).read_text('utf8'))
+        names=list(urls)
+    else:
+        names=NAMES
+        urls=json.loads(index.read_text('utf8')) if index.exists() else locate(names)
+        if index.exists() and set(names)-urls.keys():
+            urls.update(locate(sorted(set(names)-urls.keys())))
     index.write_text(json.dumps(urls,ensure_ascii=False,indent=2),encoding='utf8')
 
     def tile(name):
@@ -67,7 +73,7 @@ def build(cache,output):
             raise ValueError(name)
         return cv2.resize(icon,(48,48),interpolation=cv2.INTER_AREA)
 
-    labels=[n for n in NAMES if n in urls]
+    labels=[n for n in names if n in urls]
     with ThreadPoolExecutor(max_workers=4) as workers:
         icons=np.stack(list(workers.map(tile,labels)))
     output.parent.mkdir(parents=True,exist_ok=True)
@@ -75,12 +81,15 @@ def build(cache,output):
     with tmp.open('wb') as stream:
         np.savez_compressed(stream,names=np.asarray(labels),icons=icons)
     tmp.replace(output)
-    print('Included',len(labels),'Missing',[n for n in NAMES if n not in urls])
+    print('Included',len(labels),'Missing',[n for n in names if n not in urls])
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('cache',type=Path)
     parser.add_argument('output',type=Path)
+    group=parser.add_mutually_exclusive_group()
+    group.add_argument('--seeds',action='store_true')
+    group.add_argument('--crops',action='store_true')
     args=parser.parse_args()
-    build(args.cache,args.output)
+    build(args.cache,args.output,args.seeds,args.crops)

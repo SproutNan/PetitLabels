@@ -3,6 +3,8 @@ No game input, process access or network. Coordinates are viewport-relative.
 SPDX-License-Identifier: AGPL-3.0-only
 """
 import hashlib
+import zipfile
+import zlib
 import os
 import json
 from pathlib import Path
@@ -13,7 +15,7 @@ import numpy as np
 
 # The embedded Python runs in isolated mode. Only add the adjacent modules.
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from collection_view import Collection, Flowers, shop_areas
+from collection_view import Collection, CropPlants, Flowers, Seeds, shop_areas
 
 cv2.setNumThreads(2)
 ROOT = Path(__file__).resolve().parent
@@ -22,7 +24,7 @@ BASE = np.array([75, 83, 90])
 PANEL = np.array([205, 225, 230])
 DISC = np.array([[196,202,203], [186,184,137], [162,128,155], [66,167,205]])
 PITCH = 87
-VIEWPORTS = {'-': (202, 200), 'S': (0,485), 'E': (0,200), 'B': (430,46), 'G': (0,700)}
+VIEWPORTS = {'-': (280,110), 'S': (0,485), 'E': (0,200), 'B': (430,46), 'G': (0,700), 'N': (700,75)}
 
 # Three fixed toolbars. A cropped game window is tested before any atlas
 # lookup. The two build screens share controls but have different y anchors.
@@ -35,18 +37,78 @@ def toolbar(view, mode):
     w=view.shape[1]
     if mode=='B':
         # Pale bottom search button, dark magnifying glass and panel strip.
-        cut=view[663:698,w-75:w-40]
-        grey=cv2.cvtColor(cut,cv2.COLOR_BGR2GRAY)
-        paper=near(cut,PANEL,22)
-        return (np.mean(paper[_OUTER]>0)>.55 and
-                np.mean(grey[(_LENS>6.7)&(_LENS<10)]<140)>.63 and
-                np.mean(grey[_LENS<3.5]>165)>.67 and
-                cv2.countNonZero(near(view[578:631,w-92:w-70],PANEL,24))>380)
+        if cv2.countNonZero(near(view[578:631,w-92:w-70],PANEL,24))<=380:
+            return False
+        # Fractional client scaling can shift the magnifier by 1-2 pixels.
+        for dx,dy in ((0,0),(1,2),(-1,1)):
+            cut=view[663+dy:698+dy,w-75+dx:w-40+dx]
+            grey=cv2.cvtColor(cut,cv2.COLOR_BGR2GRAY)
+            if (np.mean(near(cut,PANEL,22)[_OUTER]>0)>.55 and
+                    np.mean(grey[(_LENS>6.7)&(_LENS<10)]<140)>.63 and
+                    np.mean(grey[_LENS<3.5]>165)>.67):
+                return True
+        return False
     y=560 if mode=='S' else 270
     # A nested category bar (e.g. Plants > Flowers) raises the main controls.
     return build_controls(view,w,y) or build_controls(view,w,y-43)
 
-def build_controls(view,w,y):
+def column_score(view):
+    # On taller displays a bottom-aligned viewport and a stretched one
+    # can share the same search button. Check the spacing of the category
+    # icons as well. Include the gaps so an adjacent icon cannot stand in.
+    return column_score_from_red(view[:,-69:-45,2])
+
+
+def column_score_from_red(red):
+    column=red<150
+    centers=sum(column[y-13:y+14].sum() for y in (215,273,331,390,448,506))
+    gaps=sum(column[y-9:y+10].sum() for y in (185,244,302,360,419,477,535))
+    return int(centers)-int(gaps)
+
+
+def bag_column(view):
+    return column_score(view)>900
+
+
+def tall_bag(view,extra):
+    """Width-scaled bag: centred tabs, bottom-aligned search, more rows.
+
+    The client may differ from the nominal display by a few pixels. Locate
+    the dark lens inside the pale button before checking its ring and hole.
+    A truly stretched 16:9 bag has wider spacing between the six tabs.
+    """
+    tabs=view[extra//2:]
+    score=column_score(tabs)
+    if score<=900:
+        return False
+    column=view[:,-69:-45,2]
+    flat=cv2.resize(column,(24,round(len(view)*720/(720+extra))))
+    if column_score_from_red(flat)>score:
+        return False
+    bottom=view[extra:]
+    if cv2.countNonZero(near(bottom[578:631,-92:-70],PANEL,24))<=380:
+        return False
+    area=bottom[658:700,-82:-30]
+    gray=cv2.cvtColor(area,cv2.COLOR_BGR2GRAY)
+    x,y,w,h=cv2.boundingRect(cv2.inRange(gray,0,139))
+    if not (23<=w<=32 and 23<=h<=32 and 7<=x<=19 and 3<=y<=15):
+        return False
+    # The stem runs down and to the right. The hollow is about 10 units
+    # from the upper-left corner of the complete dark glyph.
+    cx=x+10
+    cy=y+10
+    patch=gray[cy-12:cy+13,cx-12:cx+13]
+    return (patch.shape==(25,25) and (patch[_RING]<140).mean()>.62 and
+            (patch[_HOLE]>165).mean()>.70)
+
+
+_LY,_LX=np.mgrid[-12:13,-12:13]
+_RADIUS2=_LX**2+_LY**2
+_RING=(_RADIUS2>6**2)&(_RADIUS2<9**2)
+_HOLE=_RADIUS2<3**2
+
+
+def build_controls(view,w,y,align=False):
     hits=0
     for offset in (52,113,174):
         x=w-offset
@@ -56,6 +118,12 @@ def build_controls(view,w,y):
         tint=near(part,np.array([216,250,255]),38)
         total=cv2.countNonZero(tint)
         if 46<=total<=210 and np.sum(tint[_CENTER]>0)>.83*total:
+            if align:
+                # A 16:10 fit can move the normal row almost onto the
+                # nested one (40 vs 43 units). Check glyph centres too.
+                left,top,width,height=cv2.boundingRect(tint[3:-3,3:-3])
+                if abs(top+height/2-14)>2 or abs(left+width/2-14)>2.5:
+                    continue
             hits+=1
     return hits>=2
 
@@ -94,9 +162,19 @@ _RAIL_MAP=np.empty((len(_ROWS),14*6,2),np.int16)
 _RAIL_MAP[:,:,0]=(np.arange(69,1217,PITCH)[:,None]+np.array([-39,-38,-37,37,38,39])).ravel()
 _RAIL_MAP[:,:,1]=np.arange(314,696)[:,None]
 
-def expanded_phase(view):
+def expanded_phase(view,sx=None):
     start=360 if plant_tab(view,'E') else 314
-    rails=cv2.remap(view,_RAIL_MAP[start-314:],_NO_FRACTION,cv2.INTER_NEAREST)
+    if sx is None:
+        rails=cv2.remap(view,_RAIL_MAP[start-314:],_NO_FRACTION,cv2.INTER_NEAREST)
+    else:
+        # The first visible column and the number of columns can both change.
+        width=view.shape[1]
+        centers=np.arange(sx,width,PITCH)
+        centers=np.floor(centers[(centers>=65)&(centers<=width-65)]).astype(int)
+        if not len(centers):
+            return None
+        edges=(centers[:,None]+[-39,-38,-37,37,38,39]).ravel()
+        rails=np.ascontiguousarray(view[start:696,edges])
     masked=near(rails,BASE,8)|near(rails,_SELECTED,9)
     rows=_ROWS[start-314:]
     profile=np.bincount(rows,masked.mean(1),minlength=PITCH)/np.bincount(rows)
@@ -106,9 +184,28 @@ def expanded_phase(view):
 
 
 def plant_tab(view,mode):
-    if mode not in ('E','S') or abs(view.shape[1]-1280)>2:
+    if mode not in ('E','S'):
         return False
     bar=517 if mode=='S' else 270
+    if abs(view.shape[1]-1280)>2:
+        # The underline moves as the tab strip reflows. Look for the gold
+        # subcategory disc and the flower glyph in the row below instead.
+        row=view[bar+35:bar+87]
+        gold=cv2.inRange(row,(60,205,237),(138,253,255))
+        if not any(42<=w<=52 and 42<=h<=52 for x,y,w,h in bounds(gold)):
+            return False
+        ivory=cv2.inRange(row,(182,225,235),(245,255,255))
+        ink=cv2.inRange(row,(35,51,70),(89,101,124)) & cv2.dilate(gold,np.ones((27,27),np.uint8))
+        for glyph in (ivory,ink):
+            for x,y,w,h in bounds(glyph):
+                if not (21<=w<=26 and 25<=h<=31 and 9<=y<=15):
+                    continue
+                # A broad blossom, a narrow stem and two leaves.
+                shape=glyph[y:y+h,x:x+w]
+                if (shape[6].mean()>200 and shape[16].mean()<145 and
+                        shape[21].mean()>145):
+                    return True
+        return False
     return cv2.countNonZero(near(view[bar+14:bar+23,774:822],np.array([96,213,251]),30))>75
 
 
@@ -127,11 +224,21 @@ def construction(view,mode):
         return '', []
     opened = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3,3),np.uint8))
     # Labels may cover the first and last three pixels of a tile.
+    dynamic=expanded and abs(w-1280)>2
+    minimum=42 if dynamic else 69
     boxes = [(x+a/2, y0+y+b/2) for x,y,a,b in bounds(opened)
-             if 75<=a<=84 and 69<=b<=84]
+             if 75<=a<=84 and minimum<=b<=84]
     if not boxes:
         return '', []
     sx, nx = phase([x for x,y in boxes])
+    if dynamic:
+        sy=expanded_phase(view,sx)
+        if sy is not None:
+            return cells(view,mode,sx,sy)
+        boxes=[(x+a/2, y0+y+b/2) for x,y,a,b in bounds(opened)
+               if 75<=a<=84 and 69<=b<=84]
+        if not boxes:
+            return '', []
     sy, ny = phase([y for x,y in boxes])
     if min(nx,ny)<2 and len(boxes)>3:
         return '', []
@@ -175,13 +282,13 @@ _KERNEL=(_OUT/_OUT.sum()-_IN/_IN.sum()).astype(np.float32)
 _PEAK=np.ones((27,19),np.uint8)
 _ARC_Y,_ARC_X=np.argwhere(_IN)[::6].T
 
-def bag(view):
+def bag(view,extra=0):
     """Locate circular slots by their exposed left and right arcs.
     The y coordinates of the four columns are slightly different.
     """
     w = view.shape[1]
     left, top = w-430, 46
-    field = view[top:640,left:w-90]
+    field = view[top:640+extra,left:w-90]
     mask = near(field, PANEL, 11)
     if cv2.countNonZero(mask) < mask.size*.18:
         return []
@@ -190,11 +297,12 @@ def bag(view):
     scores = cv2.matchTemplate(mask.astype(np.float32)/255, _KERNEL, cv2.TM_CCORR)
     yy, xx = np.where((scores>.47) & (scores==cv2.dilate(scores,_PEAK)))
     centers=[]
+    mid=360+extra*.5
     for j,i in sorted(zip(yy,xx),key=lambda p:-scores[p]):
         cx,cy = int(left+i+34),int(top+j+19)
-        if not 94<=cy<=610 or any(abs(cx-a)<34 and abs(cy-b)<40 for a,b in centers):
+        if not 94<=cy<=610+extra or any(abs(cx-a)<34 and abs(cy-b)<40 for a,b in centers):
             continue
-        curve = .000203*(cy-360)**2 - .0123*(cy-360)
+        curve = .000203*(cy-mid)**2 - .0123*(cy-mid)
         if min(abs(cx-w+k-curve) for k in (361,292,222,152))>13:
             continue
         centers.append((cx,cy))
@@ -210,6 +318,8 @@ def bag(view):
     return [(float(cx),float(cy),DISC[k] if dist[i,k]<18 else shades[i])
             for i,((cx,cy),k) in enumerate(zip(centers,nearest))]
 
+CUISINE_FILES=('cuisine_ingredient_icons.npz','cuisine_dish_icons.npz')
+
 def icons(root):
     path = ROOT/'living-icons-80642a1c.npz'
     if hashlib.sha256(path.read_bytes()).hexdigest()!=PACK_HASH:
@@ -221,7 +331,7 @@ def icons(root):
             if end>start:
                 yield str(name), int(section), cv2.imdecode(stream[start:end], -1)
             start = end
-    for fn in ('cuisine_ingredient_icons.npz','cuisine_dish_icons.npz'):
+    for fn in CUISINE_FILES:
         with np.load(root/'resource'/'data'/fn,allow_pickle=False) as pack:
             for name,image in zip(pack['names'],pack['icons']):
                 yield str(name), 2, image
@@ -232,22 +342,65 @@ USED = ((gx-9)**2+(gy-9)**2 < 81) & ~((gx>10)&(gy>13)) & ~((gx<5)&(gy<5)) & ~((g
 def shrink(icon):
     return cv2.resize(icon,(SIDE,SIDE),interpolation=cv2.INTER_AREA)[USED]
 
+INDEX = ROOT/'icon-index-v1.npz'
+
+
+def icon_inputs(root):
+    # Fingerprint the same packaged sources that feed shrink(). A stale or
+    # incomplete index is optional and must not disable the normal matcher.
+    files=[ROOT/'living-icons-80642a1c.npz'] + [
+        root/'resource'/'data'/name for name in CUISINE_FILES]
+    hashes=[hashlib.sha256(p.read_bytes()).hexdigest() for p in files]
+    if hashes[0]!=PACK_HASH:
+        raise ValueError('家具服饰识别包校验失败')
+    return hashes
+
+
+def prepare_icons(root):
+    names,kinds,samples=[],[],[]
+    for name,kind,image in icons(root):
+        if image is None or image.ndim!=3 or image.shape[2]!=4:
+            continue
+        names.append(name)
+        kinds.append(kind)
+        samples.append(shrink(image))
+    return names,kinds,np.stack(samples)
+
+
+def read_index(root,index):
+    if index.is_file():
+        try:
+            with np.load(index,allow_pickle=False) as data:
+                if data['inputs'].tolist()==icon_inputs(root):
+                    names=data['names'].tolist()
+                    kinds=data['kinds'].tolist()
+                    atlas=data['atlas']
+                    if (isinstance(names,list) and isinstance(kinds,list) and names
+                            and len(names)==len(kinds) and atlas.dtype==np.uint8
+                            and atlas.shape==(len(names),int(USED.sum()),4)):
+                        return names,kinds,atlas
+        except (OSError,ValueError,TypeError,KeyError,EOFError,zipfile.BadZipFile,zlib.error):
+            pass
+    return None
+
+
+def build_index(root):
+    names,kinds,atlas=prepare_icons(root)
+    np.savez(INDEX,inputs=icon_inputs(root),names=names,kinds=np.array(kinds,np.uint8),atlas=atlas)
+    loaded=read_index(root,INDEX)
+    if not loaded or loaded[0]!=names or loaded[1]!=kinds or not np.array_equal(loaded[2],atlas):
+        raise ValueError('预计算图标与原始图标不一致')
+
+
 class Matcher:
     def __init__(self, root):
-        self.names, self.kinds, samples = [],[],[]
-        for name,kind,image in icons(root):
-            if image is None or image.ndim!=3 or image.shape[2]!=4:
-                continue
-            self.names.append(name)
-            self.kinds.append(kind)
-            samples.append(shrink(image))
-        # Retain the original byte pixels; generate the same float features
-        # in small chunks only for backgrounds actually encountered.
-        self.atlas=np.stack(samples)
+        self.names,self.kinds,self.atlas=read_index(root,INDEX) or prepare_icons(root)
         self.build_ids=np.flatnonzero(np.array(self.kinds)!=1)
         self.cache={}
         self.flowers=Flowers(root/'resource/data')
         self.flowers.load_plants(ROOT/'plants.npz')
+        self.seeds=Seeds(ROOT/'seeds.npz')
+        self.crops=CropPlants(ROOT/'crops.npz')
         prices=json.loads((root/'resource'/'data'/'material_prices.json').read_text('utf8'))['items']
         self.quality={it['name']:it['quality'] for it in prices if it.get('category')=='crop'}
 
@@ -297,7 +450,7 @@ class Matcher:
         sizes=(68,70,72) if build else (52,55,58)
         # A dedicated plant sub-category can skip the much larger general atlas.
         plant_page=plant_tab(view,mode)
-        found={}
+        found={} if build else self.seeds.identify(view,slots)
         if plant_page:
             found={n:name for n,(name,value) in self.flowers.plants(view,slots,True).items()}
         groups={}
@@ -354,6 +507,10 @@ class Matcher:
                           round(float(delta),3), self.names[ids[b]], key)
                 if v>.81 and delta>.023:
                     found[n]=name
+                elif not build:
+                    plant=self.crops.identify(view,*slots[n])
+                    if plant:
+                        found[n]=plant
 
         return [(round(slots[n][0]), round(slots[n][1]), found[n]) for n in sorted(found)]
 
@@ -434,7 +591,7 @@ class Tracker:
                 cache[key]=fingerprint.copy()
         return result
 
-    def track(self,view,mode):
+    def track(self,view,mode,extra=0):
         if mode!=self.mode or self.width!=view.shape[1]:
             self.reset()
             self.mode=mode
@@ -442,7 +599,7 @@ class Tracker:
         self.frame+=1
         if mode=='-':
             return []
-        slots=bag(view) if mode=='B' else construction(view,mode)[1]
+        slots=bag(view,extra) if mode=='B' else construction(view,mode)[1]
         if not slots:
             self.previous=[]
             self.exact=None
@@ -450,8 +607,8 @@ class Tracker:
         tiny=self.fingerprints(view,slots,mode)
         if self.exact is not None and np.array_equal(tiny,self.exact):
             self.last_seen[self.last_seen==self.frame-1]=self.frame
-            self.previous=[(int(x+.5),int(y+.5),name) for (x,y,_),name in zip(slots,self.exact_names) if name]
-            return self.previous
+            return self.stabilize([(int(x+.5),int(y+.5),name)
+                                   for (x,y,_),name in zip(slots,self.exact_names) if name])
         answers=[None]*len(slots)
         if self.samples is not None:
             # A nearest match in pixel space handles motion in either direction,
@@ -462,6 +619,10 @@ class Tracker:
             for n in np.flatnonzero(distance[:,0]<=limit):
                 k=index[n,0]
                 age=self.frame-self.last_seen[k]
+                # Small changes can be an entirely different bud colour
+                # or seed emblem. Never infer these from a similar thumbnail.
+                if distance[n,0] and self.names[k].endswith(('种子','苞')):
+                    continue
                 if self.names[k] and age<120:
                     answers[n]=self.names[k]
                     self.last_seen[k]=self.frame
@@ -475,8 +636,10 @@ class Tracker:
                 # coloured buds, hover highlights and search results.
                 stripe=(self.previous[0][1]-slots[0][1])%PITCH-PITCH/2
                 centers=(np.arange(12)+.5)*58/12-29
-                keep=abs(centers-stripe)>11
-                uncertain=np.flatnonzero(distance[:,0]>limit)
+                # Include a two-pixel alignment margin so the visible part
+                # of a bud can still be required to match exactly.
+                keep=abs(centers-stripe)>13
+                uncertain=np.flatnonzero([a is None for a in answers])
                 if len(uncertain) and not keep.all():
                     saved=self.samples.reshape(len(self.names),12,-1)[:,keep].reshape(len(self.names),-1)
                     # In a vertical scroll an obscured bud cannot have
@@ -494,6 +657,8 @@ class Tracker:
                         dist,nearest=cv2.batchDistance(tests,saved,cv2.CV_32F,normType=cv2.NORM_L1,K=1,mask=columns)
                         for i in np.flatnonzero(dist[:,0]<4.6*tests.shape[1]):
                             k=nearest[i,0]
+                            if self.names[k].endswith('苞') and dist[i,0]>0:
+                                continue
                             if self.names[k] and self.frame-self.last_seen[k]<120:
                                 answers[uncertain[i]]=self.names[k]
                                 self.last_seen[k]=self.frame
@@ -528,7 +693,8 @@ class Tracker:
                     dist,nearest=cv2.batchDistance(test,saved,cv2.CV_32F,normType=cv2.NORM_L1,K=1)
                     best=int(dist.argmin())
                     k=nearest[best,0]
-                    if dist[best,0]<5.8*test.shape[1] and self.names[k] and self.frame-self.last_seen[k]<120:
+                    if (dist[best,0]<5.8*test.shape[1] and self.names[k] and
+                            not self.names[k].endswith(('种子','苞')) and self.frame-self.last_seen[k]<120):
                         answers[n]=self.names[k]
                         self.last_seen[k]=self.frame
         new=[i for i,a in enumerate(answers) if a is None]
@@ -558,6 +724,9 @@ class Tracker:
         # come from this frame, including sub-tile scrolls.
         self.exact=tiny if len(labels)==len(slots) else None
         self.exact_names=answers
+        return self.stabilize(labels)
+
+    def stabilize(self,labels):
         # Suppress single-pixel fit noise, but don't smooth or delay a scroll.
         # A slow drag accumulates against the last displayed coordinate.
         if len(labels)==len(self.previous) and labels:
@@ -569,18 +738,26 @@ class Tracker:
         self.previous=labels
         return labels
 
-    def handle(self,view,current):
+    def handle(self,view,current,extra=0):
+        if current=='N':
+            return self.collection.garden.cards(view,self.collection.known) if self.collection else '-'
         # At idle only the right toolbar and a small dialogue region are read.
         if current in ('-','G') and self.collection and self.collection.known:
             areas=shop_areas(view)
             if areas or current=='G':
                 self.reset()
                 return self.collection.shop(areas)
-        mode=detect_mode(view,current)
+            if self.collection.garden.selected(view) and any(n.endswith('种子') for n in self.collection.known):
+                self.reset()
+                return 'N'
+        if extra:
+            mode='B' if tall_bag(view,extra) else '-'
+        else:
+            mode=detect_mode(view,current)
         if current!=mode or mode=='-':
             self.reset()
             return mode
-        labels=self.track(view,mode)
+        labels=self.track(view,mode,extra)
         if self.collection:
             self.collection.observe(view,mode,labels)
         def decorate(name):
@@ -599,17 +776,36 @@ def serve():
     seed=json.loads(os.environ.get('LABELS_FIXTURE','{}')) if offline else None
     inventory=Collection(root,path,seed)
     tracker=Tracker(engine,inventory)
-    print('READY2 '+str(len(engine.names)+len(engine.flowers.plant_names)),flush=True)
+    # Send only health flags and aggregate counts, and only on change.
+    size=-1
+    seeds=0
+    dark=0
+    def health():
+        nonlocal size,seeds
+        if size!=len(inventory.known):
+            size=len(inventory.known)
+            seeds=sum(n.endswith('种子') for n in inventory.known)
+        flags=(int(inventory.unsaved) | (int(inventory.ocr.failed)<<1) |
+               (int(inventory.ocr.net is not None)<<2) | (int(dark>=3)<<3))
+        return flags,size,seeds
+
+    sent=health()
+    count_icons=len(engine.names)+len(engine.flowers.plant_names)+len(engine.seeds.names)
+    print('READY4',count_icons,*sent,flush=True)
     pipe=sys.stdin.buffer
     view=None
     last_result='-'
+    extra=0
 
     def reply(line,prior_time):
+        nonlocal sent
         # Mark completed stable reads only. The host may reuse their result
         # before the next inventory poll if all pixels still match.
         sampled=tracker.exact is not None and inventory.sample_time>prior_time
-        print(('!' if inventory.unsaved or inventory.ocr.failed else '')+
-              ('=' if sampled else '')+line,flush=True)
+        state=health()
+        prefix='' if state==sent else '@%d %d %d '%state
+        sent=state
+        print(prefix+('=' if sampled else '')+line,flush=True)
 
     while header:=pipe.read(8):
         w,code=struct.unpack('<ii',header)
@@ -621,7 +817,7 @@ def serve():
             # The host compared the whole viewport while downsampling.
             # Retry uncertain cells normally; an empty result is never pinned.
             if tracker.exact is None:
-                last_result=tracker.handle(view,tracker.mode)
+                last_result=tracker.handle(view,tracker.mode,extra)
             else:
                 inventory.observe(view,tracker.mode,tracker.previous)
             reply(last_result,prior_time)
@@ -629,29 +825,63 @@ def serve():
         if (w,code)==(0,0):
             inventory.clear()
             tracker.reset()
-            print('FAILED' if inventory.unsaved else 'CLEARED',flush=True)
+            sent=health()
+            print('CLEARED',*sent,flush=True)
             continue
-        mode=chr(code)
-        if not 880<=w<=3840 or mode not in VIEWPORTS:
-            raise ValueError('unexpected viewport')
-        width,y=VIEWPORTS[mode]
-        width=width or w
-        grid=4*width*(700-y)
-        count=grid+(4*574*175 if mode in ('-','G') else 0)
+        adaptive=code==ord('+')
+        mode='-' if adaptive else chr(code)
+        extra=0
+        if mode in ('P','b'):
+            # The host sends height instead of width for this pair. P only
+            # carries the rightmost strip. Never look for a shop in it.
+            if not 720<w<=1050:
+                raise ValueError('unexpected bag height')
+            extra,w=w-720,1280
+            mode='-' if mode=='P' else 'B'
+            width,y=(112,110) if mode=='-' else VIEWPORTS['B']
+        else:
+            if not 880<=w<=3840 or mode not in VIEWPORTS:
+                raise ValueError('unexpected viewport')
+            width,y=VIEWPORTS[mode]
+            width=width or w
+        bottom=700+extra
+        grid=4*width*(bottom-y)
+        count=grid+(4*574*175 if not extra and mode in ('-','G') else 0)
         raw=pipe.read(count)
         if len(raw)!=count:
             break
-        if view is None or view.shape[1]!=w:
-            view=np.zeros((700,w,3),np.uint8)
+        if view is None or view.shape[:2]!=(bottom,w):
+            view=np.zeros((bottom,w,3),np.uint8)
         if grid:
-            pixels=np.frombuffer(raw,np.uint8,count=grid).reshape(700-y,width,4)
+            pixels=np.frombuffer(raw,np.uint8,count=grid).reshape(bottom-y,width,4)
             cv2.cvtColor(pixels,cv2.COLOR_BGRA2BGR,dst=view[y:,w-width:])
         if count>grid:
             dialogue=np.frombuffer(raw,np.uint8,offset=grid).reshape(175,574,4)
             cv2.cvtColor(dialogue,cv2.COLOR_BGRA2BGR,dst=view[480:655,w//2-287:w//2+287])
-        last_result=tracker.handle(view,mode)
+        # Sample only the regions already captured for the idle probe.
+        if (mode=='-' and view[116:700:12,-280::12].max()<12 and
+                view[480:655:12,w//2-287:w//2+287:12].max()<12):
+            dark=min(dark+1,3)
+        else:
+            dark=0
+        # A tall probe has no centre strip and cannot verify a dialogue.
+        if extra and mode=='-':
+            tracker.reset()
+            last_result='B' if tall_bag(view,extra) else '-'
+        else:
+            last_result=tracker.handle(view,mode,extra)
+        if adaptive:
+            if last_result=='B' and not bag_column(view):
+                last_result='-'
+            elif last_result in ('S','E'):
+                y=560 if last_result=='S' else 270
+                if not (build_controls(view,w,y,True) or build_controls(view,w,y-43,True)):
+                    last_result='-'
         reply(last_result,prior_time)
 
 
 if __name__=='__main__':
-    serve()
+    if sys.argv[1:]==['--prepare-index']:
+        build_index(ROOT)
+    else:
+        serve()

@@ -135,10 +135,18 @@ def build(src,target,portable):
         shutil.copy2(HERE/'LICENSE',work)
         shutil.copy2(HERE/'NumPy-LICENSE.txt',work)
         exe='物品名浮窗.exe'
+        shutil.copy2(HERE/'resource/PetitLabels.ico',work/'resource')
         for name in ('ONNXRuntime-LICENSE','ONNXRuntime-ThirdPartyNotices.txt'):
             shutil.copy2(HERE/name,work/'licenses')
-        for name in ('Labels.cs','test_scroll.py','test_collection.py','build_portable.cmd'):
+        for name in ('Labels.cs','test_scroll.py','test_collection.py','test_seeds.py','test_buds.py','FAQ.txt','build_portable.cmd'):
             shutil.copy2(HERE/name,work)
+        for atlas in ('seeds','crops'):
+            file=atlas+'.npz'
+            if (HERE/file).is_file():
+                shutil.copy2(HERE/file,work)
+            else:
+                subprocess.run([str(src/'python/python.exe'),'-B','-I','-X','utf8',str(HERE/'prepare_plants.py'),
+                                str(HERE/'.build'/atlas),str(work/file),'--'+atlas],check=True,timeout=240)
     else:
         for name in ('integrity-manifest.json','integrity-manifest.sig'):
             shutil.copy2(src/name,target)
@@ -154,9 +162,13 @@ def build(src,target,portable):
                         str(HERE/'.build/plants'),str(work/'plants.npz')],check=True,timeout=120)
     for name in ('recognizer.py','collection_view.py',PACK):
         shutil.copy2(HERE/name,work)
+    if portable:
+        subprocess.run([str(work/'python/python.exe'),'-B','-I','-X','utf8',
+                        str(work/'recognizer.py'),'--prepare-index'],check=True)
     subprocess.run([str(CSC),'/nologo','/codepage:65001','/target:winexe','/platform:x64',
                     '/optimize+','/unsafe','/define:'+('PORTABLE' if portable else 'HOSTED'),
                     '/out:'+str(work/exe),'/r:System.Drawing.dll','/r:System.Windows.Forms.dll',
+                    *(['/win32icon:'+str(work/'resource/PetitLabels.ico')] if portable else []),
                     str(work/'Labels.cs')],check=True)
     print('Built',work/exe)
 
