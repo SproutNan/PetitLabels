@@ -138,7 +138,7 @@ def build(src,target,portable):
         shutil.copy2(HERE/'resource/PetitLabels.ico',work/'resource')
         for name in ('ONNXRuntime-LICENSE','ONNXRuntime-ThirdPartyNotices.txt'):
             shutil.copy2(HERE/name,work/'licenses')
-        for name in ('Labels.cs','test_scroll.py','test_collection.py','test_seeds.py','test_buds.py','FAQ.txt','build_portable.cmd'):
+        for name in ('Labels.cs','test_scroll.py','test_collection.py','test_seeds.py','test_buds.py','Breeding.cs','FAQ.txt','build_portable.cmd'):
             shutil.copy2(HERE/name,work)
         for atlas in ('seeds','crops'):
             file=atlas+'.npz'
@@ -168,7 +168,7 @@ def build(src,target,portable):
     subprocess.run([str(CSC),'/nologo','/codepage:65001','/target:winexe','/platform:x64',
                     '/optimize+','/unsafe','/define:'+('PORTABLE' if portable else 'HOSTED'),
                     '/out:'+str(work/exe),'/r:System.Drawing.dll','/r:System.Windows.Forms.dll',
-                    *(['/win32icon:'+str(work/'resource/PetitLabels.ico')] if portable else []),
+                    *(['/win32icon:'+str(work/'resource/PetitLabels.ico'),str(work/'Breeding.cs')] if portable else []),
                     str(work/'Labels.cs')],check=True)
     print('Built',work/exe)
 

@@ -15,7 +15,7 @@ import numpy as np
 
 # The embedded Python runs in isolated mode. Only add the adjacent modules.
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from collection_view import Collection, CropPlants, Flowers, Seeds, shop_areas
+from collection_view import Collection, FlowerScan, SWATCHES, CropPlants, Flowers, Seeds, shop_areas
 
 cv2.setNumThreads(2)
 ROOT = Path(__file__).resolve().parent
@@ -550,6 +550,8 @@ class Tracker:
     def reset(self):
         if self.collection:
             self.collection.reset()
+            if self.collection.flowers:
+                self.collection.flowers.reset_view()
         self.mode='-'
         self.width=0
         self.samples=None
@@ -791,7 +793,7 @@ def serve():
 
     sent=health()
     count_icons=len(engine.names)+len(engine.flowers.plant_names)+len(engine.seeds.names)
-    print('READY4',count_icons,*sent,flush=True)
+    print('READY5',count_icons,*sent,flush=True)
     pipe=sys.stdin.buffer
     view=None
     last_result='-'
@@ -801,15 +803,25 @@ def serve():
         nonlocal sent
         # Mark completed stable reads only. The host may reuse their result
         # before the next inventory poll if all pixels still match.
-        sampled=tracker.exact is not None and inventory.sample_time>prior_time
+        sampled=(tracker.exact is not None and inventory.sample_time>prior_time and
+                 not (inventory.flowers and inventory.flowers.rechecking))
         state=health()
         prefix='' if state==sent else '@%d %d %d '%state
         sent=state
-        print(prefix+('=' if sampled else '')+line,flush=True)
+        extra_stock=inventory.flowers.take() if inventory.flowers else ''
+        print(prefix+('=' if sampled else '')+line+extra_stock,flush=True)
 
     while header:=pipe.read(8):
         w,code=struct.unpack('<ii',header)
         prior_time=inventory.sample_time
+        if w==0 and code in (3,4):
+            inventory.flowers=FlowerScan(engine.flowers) if code==3 else None
+            inventory.reset()
+            if code==3:
+                print('FLOWERS '+','.join(f'{k}:{v}' for k,v in SWATCHES.items()),flush=True)
+            else:
+                print('OFF',flush=True)
+            continue
         if offline and (w,code)==(0,1):
             print(json.dumps(inventory.known,ensure_ascii=False,sort_keys=True),flush=True)
             continue

@@ -526,6 +526,173 @@ class GardenShop:
         return '|'.join(result)
 
 
+class FlowerScan:
+    """Session-only stacks. Never inherit the shop's historical positives."""
+    PENDING=-1  # Wire value: exclude from totals until a fresh observation.
+
+    def __init__(self,flowers):
+        self.plants=set(flowers.names)
+        self.seeds={name[:-1]+'种子' for name in self.plants if name.endswith('株')}
+        self.counts={}
+        self.changed=False
+        self.anchor=None
+        self.reset_view()
+
+    def reset_view(self):
+        self.priority=False
+        self.rechecking=False
+        self.moving=None
+        self.bag_reads={}
+
+    def store(self,seen):
+        if any(self.counts.get(n)!=q for n,q in seen.items()):
+            self.counts.update(seen)
+            self.changed=True
+
+    def scroll(self,view,mode,labels,read,now):
+        # The shop needs a stationary layout. In the opt-in scan two frames
+        # may instead agree on a name and quantity at different coordinates.
+        # Skip the first layout, and bound the poll rate during a drag.
+        if mode=='B':
+            self.priority=self.rechecking=False
+        elif not self.priority:
+            prior=self.anchor[1] if self.anchor and self.anchor[0][0]==mode else ()
+            self.priority=any(self.counts.get(n) in (self.PENDING,1,2,3)
+                              for group in (prior,labels) for _,_,n in group)
+        if self.moving is None or self.moving[0]!=mode or now-self.moving[1]>.5:
+            self.moving=(mode,now,{})
+            return
+        if now-self.moving[1]<(.025 if mode=='B' else .05 if self.priority else .08):
+            return
+        if mode=='B':
+            # Bag digits invoke OCR. Rotate a small budget over visible flower
+            # seeds rather than blocking one frame for the entire grid.
+            stacks={}
+            for x,y,name in labels:
+                if name in self.seeds:
+                    stacks.setdefault(name,[]).append((x,y))
+            for name in sorted(stacks,key=lambda n:self.bag_reads.get(n,(0,None))[0])[:2]:
+                stamp,prior=self.bag_reads.get(name,(0,None))
+                values=[read(view,x,y) for x,y in stacks[name]]
+                qty=sum(values) if all(values) else None
+                if qty and qty==prior and now-stamp<1.2:
+                    self.store({name:qty})
+                self.bag_reads[name]=(now,qty)
+            self.moving=(mode,now,{})
+        else:
+            seen={}
+            for x,y,name in labels:
+                if name in self.plants:
+                    qty=read(view,x,y)
+                    if qty:
+                        seen[name]=seen.get(name,0)+qty
+            prior=self.moving[2]
+            self.store({n:q for n,q in seen.items() if prior.get(n)==q})
+            self.moving=(mode,now,seen)
+
+    @staticmethod
+    def page(view,mode):
+        # Active tab underline and optional subcategory disc. Layouts can reflow
+        # with aspect ratio, so compare positions instead of hardcoding Plants.
+        if mode=='B':
+            return None
+        for bar in ((517,560) if mode=='S' else (270,227)):
+            line=_mask(view[bar+11:bar+25],(60,186,230),(141,252,255))
+            tabs=[(x+w//2)//8 for x,y,w,h in _boxes(line) if 32<=w<=90 and 4<=h<=9]
+            if len(tabs)!=1:
+                continue
+            row=_mask(view[bar+35:bar+87],(60,205,237),(138,253,255))
+            sub=next(((x+w//2)//8 for x,y,w,h in _boxes(row) if 42<=w<=52 and 42<=h<=52),None)
+            return bar,tabs[0],sub
+        return None
+
+    def reconcile(self,view,mode,labels,seen):
+        # Compare stable layouts only. A toolbar can vanish briefly during
+        # placement, so keep the last stable reference across tracker resets.
+        page=(mode,view.shape[1],self.page(view,mode))
+        cells=sorted(labels,key=lambda p:(p[1],p[0]))
+        anchor=self.anchor
+        self.anchor=(page,cells)
+        if not anchor or anchor[0]!=page or not anchor[1]:
+            return
+        old=anchor[1]
+        names={n for x,y,n in cells}
+        missing=[i for i,(_,_,n) in enumerate(old)
+                 if n not in names and self.counts.get(n,0)!=0 and
+                 n in (self.seeds if mode=='B' else self.plants)]
+        if not missing:
+            return
+
+        def occupant(pos,name):
+            x,y=pos[:2]
+            return next((cell for cell in cells if cell[2]==name and
+                         abs(cell[0]-x)<=3 and abs(cell[1]-y)<=3),None)
+
+        def clipped(item,neighbour,match):
+            # A one-pixel drag can clip an edge cell while every other name
+            # still appears stationary within the grid's rounding tolerance.
+            if mode=='S':
+                x=item[0]+match[0]-neighbour[0]
+                return not 65<x<view.shape[1]-65
+            if mode=='E':
+                y=item[1]+match[1]-neighbour[1]
+                return y>=668 or y<=350 or y<=393<=item[1]
+            return False
+
+        for i in missing:
+            item=old[i]
+            name=item[2]
+            left=i>0 and occupant(old[i-1],old[i-1][2])
+            right=i+1<len(old) and occupant(old[i+1],old[i+1][2])
+            if ((left and clipped(item,old[i-1],left)) or
+                    (right and clipped(item,old[i+1],right))):
+                continue
+            filled=i+1<len(old) and not right and occupant(item,old[i+1][2])
+            if left and filled:
+                # Pinned predecessor + successor closing the gap. Their digit
+                # crops may be obscured; only the two stable names are needed.
+                seen[name]=0
+            elif mode!='B' and 0<self.counts[name]<=3:
+                # At an edge or a hole, don't turn a possible miss into zero.
+                # Whole-strip shifts have no pinned neighbour. In the expanded
+                # grid a horizontal shift within one row cannot be a scroll.
+                short_strip=(mode=='S' and page[2] is not None and
+                             item[0]<=73 and old[-1][0]+87<=view.shape[1]-65)
+                first=(i==0 and filled and abs(old[1][1]-item[1])<=3 and
+                       (mode=='E' or short_strip))
+                lone=len(old)==1 and not cells and page[2] is not None
+                if left or right or first or lone:
+                    seen[name]=self.PENDING
+
+    def update(self,view,mode,labels,observed,previous,stable):
+        eligible=self.seeds if mode=='B' else self.plants
+        seen={n:q for n,q in observed.items() if n in eligible and previous.get(n)==q}
+        names={n for x,y,n in labels if n in eligible}
+        if stable:
+            if self.moving is not None:
+                self.reconcile(view,mode,labels,seen)
+            if mode!='B':
+                for n in names:
+                    if n not in observed and n not in previous and 0<self.counts.get(n,0)<=3:
+                        seen[n]=self.PENDING
+            self.bag_reads.clear()
+            self.moving=None
+            self.store(seen)
+        # Low stacks include the last self-pair (two or three of one colour).
+        # Recheck changes promptly but allow the host to reuse settled frames.
+        if mode!='B':
+            low=any(self.counts.get(n) in (self.PENDING,1,2,3) or observed.get(n) in (1,2,3) for n in names)
+            self.priority=low or (not stable and self.priority)
+            self.rechecking=self.priority and (not stable or any(
+                observed.get(n)!=previous.get(n) for n in names))
+
+    def take(self):
+        if not self.changed:
+            return ''
+        self.changed=False
+        return '\t'+','.join(f'{n}:{q}' for n,q in self.counts.items())
+
+
 class Collection:
     """Last confirmed positive observations. A scan is never a complete inventory."""
     def __init__(self,root,filename=None,seed=None):
@@ -534,6 +701,7 @@ class Collection:
         self.garden=GardenShop(self.ocr)
         self.counts=Quantities(root/'resource/data',self.ocr)
         self.known={}
+        self.flowers=None
         self.shop_key=None
         self.offer=''
         self.unsaved=False
@@ -570,22 +738,33 @@ class Collection:
     def clear(self):
         self.reset()
         self.known.clear()
+        if self.flowers:
+            self.flowers.counts.clear()
+            self.flowers.anchor=None
+            self.flowers.reset_view()
+            self.flowers.changed=True
         self.save()
 
     def observe(self,view,mode,labels,now=None):
-        # No number recognition while scrolling. Verify two independent
-        # stationary views before updating a count. Never add across frames.
-        if mode not in ('B','S','E') or not labels:
+        # The persistent shop memory only accepts stationary views. The optional
+        # flower scan can also follow moving stacks without saving them.
+        # A stable empty island inventory can be evidence for its last stack.
+        if mode not in ('B','S','E') or (not labels and (not self.flowers or mode=='B')):
             self.reset()
             return
         layout=(mode,tuple(labels))
         if layout!=self.previous_layout:
+            if self.flowers:
+                read=self.counts.bag if mode=='B' else self.counts.build
+                self.flowers.scroll(view,mode,labels,read,time.monotonic() if now is None else now)
             self.reset()
             self.previous_layout=layout
             return
         now=time.monotonic() if now is None else now
-        if now-self.sample_time<.13:
+        interval=.05 if self.flowers and self.flowers.priority else .13
+        if now-self.sample_time<interval:
             return
+        stable=self.sample_time!=0
         self.sample_time=now
         read=self.counts.bag if mode=='B' else self.counts.build
         seen={}
@@ -602,6 +781,8 @@ class Collection:
                 # Only stacks in the same frame may contribute to a sum.
                 seen[name]=seen.get(name,0)+qty
         changed={n:q for n,q in seen.items() if q==self.previous.get(n) and self.known.get(n)!=q}
+        if self.flowers:
+            self.flowers.update(view,mode,labels,seen,self.previous,stable)
         self.previous=seen
         if changed:
             self.known.update(changed)

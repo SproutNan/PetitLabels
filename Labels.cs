@@ -17,9 +17,9 @@ using Microsoft.Win32.SafeHandles;
 #if PORTABLE
 [assembly: System.Reflection.AssemblyTitle("星布谷地 · 物品名浮窗")]
 [assembly: System.Reflection.AssemblyProduct("PetitLabels")]
-[assembly: System.Reflection.AssemblyVersion("0.2.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("0.2.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("0.3.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("0.3.0.3")]
+[assembly: System.Reflection.AssemblyInformationalVersion("0.3.0")]
 #endif
 
 static class Native {
@@ -209,7 +209,7 @@ sealed class Reader : IDisposable {
         input=worker.StandardInput.BaseStream;
         try {
             string[] status=Answer().Split(' ');
-            if(status.Length!=5 || status[0]!="READY4") throw new InvalidDataException("识别器版本不匹配，请完整解压新版本。");
+            if(status.Length!=5 || status[0]!="READY5") throw new InvalidDataException("识别器版本不匹配，请完整解压新版本。");
             Count=int.Parse(status[1]).ToString();
             State=new Health(status,2);
         } catch { Dispose(); throw; }
@@ -293,6 +293,17 @@ sealed class Reader : IDisposable {
         finally {dest.UnlockBits(lockData);}
     }
     public void Reset() {mode='-';canRepeat=false;option=0;}
+#if PORTABLE
+    public FlowerStock Flowers {get;private set;}
+    public void SetFlowerScan(bool enable) {
+        input.Write(new byte[]{0,0,0,0,(byte)(enable?3:4),0,0,0},0,8);
+        input.Flush();
+        string response=Answer();
+        if(enable ? !response.StartsWith("FLOWERS ") : response!="OFF") throw new InvalidDataException();
+        Flowers=enable?new FlowerStock(response.Substring(8)):null;
+        verified=null;
+    }
+#endif
     public string PreviewCounts() {
         input.Write(new byte[]{0,0,0,0,1,0,0,0},0,8);
         input.Flush();
@@ -390,6 +401,15 @@ sealed class Reader : IDisposable {
         input.Write(message,0,message.Length);
         input.Flush();
         string line=Answer();
+#if PORTABLE
+        if(Flowers!=null) {
+            int split=line.IndexOf('\t');
+            if(split>=0) {
+                Flowers=new FlowerStock(Flowers,line.Substring(split+1));
+                line=line.Substring(0,split);
+            }
+        }
+#endif
         if(line.StartsWith("@")) {
             var fields=line.Substring(1).Split(new[]{' '},4);
             State=new Health(fields,0);
@@ -512,7 +532,7 @@ static class Paint {
         int y=(int)((searching?(mode=='E'?155:440):(mode=='E'?292:569))*s);
         return new Rectangle(box.Left,box.Top+y,box.Width,box.Height-y);
     }
-    public static void Render(Surface surface,Viewport view,Rectangle region,string result,int hover,bool single,string query="") {
+    public static void Render(Surface surface,Viewport view,Rectangle region,string result,int hover,bool single,string query="",bool splitSearch=false) {
         var box=view.Bounds;
         char mode=result[0];
         var list=Item.Parse(result);
@@ -538,9 +558,11 @@ static class Paint {
                 using(var bg=new SolidBrush(Color.FromArgb(235,36,46,47)))
                 using(var ink=new SolidBrush(Color.FromArgb(255,226,122))) {
                     float width=g.MeasureString(summary,font,900,format).Width+32*s;
-                    using(var pill=Round((box.Width-width)/2,cy-12*s,width,24*s,12*s))
+                    float center=box.Width/2;
+                    if(splitSearch) center=Math.Min(box.Width*.75f,box.Width-width/2-2*s);
+                    using(var pill=Round(center-width/2,cy-12*s,width,24*s,12*s))
                         g.FillPath(bg,pill);
-                    g.DrawString(summary,font,ink,new PointF(box.Width/2,cy),format);
+                    g.DrawString(summary,font,ink,new PointF(center,cy),format);
                 }
             }
             for(int i=0;i<list.Count;i++) {
@@ -971,14 +993,27 @@ sealed class Overlay : NativeWindow, IDisposable {
         public bool Black;
         public string Result;
         public DateTime Time;
+#if PORTABLE
+        public FlowerStock Flowers;
+        public int Generation;
+#endif
     }
 #if HOSTED
     public const string Title="MaaPetit · 物品名浮窗";
 #else
-    public const string Title="星布谷地 · 物品名浮窗 v0.2.0";
+    public const string Title="星布谷地 · 物品名浮窗 0.3.0";
 #endif
 #if PORTABLE
     StartupNotice startup;
+    readonly BreedingPanel breeding;
+    readonly ToolStripMenuItem flowerToggle;
+    volatile int flowerGeneration; // odd while enabled, fresh session for every opt-in
+    bool flowerConflict;
+    void StopPanel() {
+        breeding.Shortcut(false);
+        breeding.Open=false;
+        breeding.Hide();
+    }
 #endif
     readonly NotifyIcon tray;
     readonly ContextMenuStrip menu;
@@ -1003,6 +1038,7 @@ sealed class Overlay : NativeWindow, IDisposable {
     IntPtr game;
     bool registered;
     string query="",lastQuery="";
+    bool lastSplit;
     DateTime lastBuild;
     volatile Frame latest;
     volatile string error,ready;
@@ -1041,6 +1077,16 @@ sealed class Overlay : NativeWindow, IDisposable {
         menu.Items.Add(pause);
         menu.Items.Add(only);
         menu.Items.Add("岛建查找      Ctrl+F").Enabled=false;
+#if PORTABLE
+        breeding=new BreedingPanel(window);
+        flowerToggle=new ToolStripMenuItem("花卉杂交助手     Ctrl+D"){CheckOnClick=true};
+        flowerToggle.CheckedChanged+=delegate {
+            flowerGeneration++;
+            flowerConflict=false;
+            StopPanel();
+        };
+        menu.Items.Add(flowerToggle);
+#endif
         clear=menu.Items.Add("清空图鉴记忆…",null,delegate {ClearCollection();});
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出物品名",null,delegate {Application.ExitThread();});
@@ -1090,6 +1136,9 @@ sealed class Overlay : NativeWindow, IDisposable {
         if(!pauseKey) conflicts.Add("Ctrl+Alt+N");
         if(!hoverKey) conflicts.Add("Ctrl+Alt+H");
         if(searchConflict) conflicts.Add("Ctrl+F");
+#if PORTABLE
+        if(flowerConflict) conflicts.Add("Ctrl+D");
+#endif
         d.Keys=string.Join(" / ",conflicts);
         d.Evaluate();
         return d;
@@ -1121,7 +1170,17 @@ sealed class Overlay : NativeWindow, IDisposable {
                 ready=reader.Count;
                 string previous="-";
                 int still=0;
+#if PORTABLE
+                int generation=0;
+#endif
                 while(!stop) {
+#if PORTABLE
+                    int requested=flowerGeneration;
+                    if(requested!=generation) {
+                        reader.SetFlowerScan((requested&1)!=0);
+                        generation=requested;
+                    }
+#endif
                     if(clearRequested) {
                         clearRequested=false;
                         reader.ClearCollection();
@@ -1148,7 +1207,12 @@ sealed class Overlay : NativeWindow, IDisposable {
                     bool valid=!paused && box==Native.Game(out active) && target==active;
                     if(valid) {
                         Interlocked.Exchange(ref readFailed,IntPtr.Zero);
-                        recent=latest=new Frame{Client=box,View=reader.View,Target=target,Black=reader.State.Black,Result=line,Time=DateTime.UtcNow};
+                        var frame=new Frame{Client=box,View=reader.View,Target=target,Black=reader.State.Black,Result=line,Time=DateTime.UtcNow};
+#if PORTABLE
+                        frame.Generation=generation;
+                        frame.Flowers=reader.Flowers;
+#endif
+                        recent=latest=frame;
                     } else {latest=null;reader.Reset();}
                     still=valid&&line==previous?Math.Min(8,still+1):0;
                     if(still==0) Native.PostMessage(window,FrameReady,IntPtr.Zero,IntPtr.Zero);
@@ -1208,9 +1272,24 @@ sealed class Overlay : NativeWindow, IDisposable {
     }
     void Toggle(int id) {
         if(error!=null) return;
+#if PORTABLE
+        if(id==4) {
+            var f=latest;
+            IntPtr target;
+            if(!breeding.Registered || !flowerToggle.Checked || paused || editing || f==null ||
+               (f.Result[0]!='S' && f.Result[0]!='E') || f.Client!=Native.Game(out target) || target!=f.Target ||
+               (DateTime.UtcNow-f.Time).TotalMilliseconds>300) return;
+            breeding.Open=!breeding.Open;
+            Refresh();
+            return;
+        }
+#endif
         if(id==3) {BeginSearch();return;}
         if(id==1) {EndSearch(true,false);RegisterSearch(false);}
         if(id==1) {
+#if PORTABLE
+            StopPanel();
+#endif
             paused=!paused;
             pause.Checked=paused;
             pause.Text=pause.Text.Replace(paused?"暂停显示":"恢复显示",paused?"恢复显示":"暂停显示");
@@ -1249,6 +1328,10 @@ sealed class Overlay : NativeWindow, IDisposable {
             if(failed) return;
             failed=true;
             timer.Stop();Hide();
+#if PORTABLE
+            StopPanel();
+            flowerToggle.Enabled=false;
+#endif
 #if HOSTED
             MessageBox.Show(error,Title,MessageBoxButtons.OK,MessageBoxIcon.Warning);
             Application.ExitThread();
@@ -1289,6 +1372,16 @@ sealed class Overlay : NativeWindow, IDisposable {
             ((DateTime.UtcNow-f.Time).TotalMilliseconds<=300 && f.Client==Native.Game()));
         bool building=valid && (f.Result[0]=='S'||f.Result[0]=='E');
         RegisterSearch(!typing && building);
+        bool splitSearch=false;
+#if PORTABLE
+        bool canPair=!typing && building && flowerToggle.Checked && f.Generation==flowerGeneration;
+        breeding.Shortcut(canPair);
+        if(canPair) {
+            flowerConflict=breeding.Conflict;
+            breeding.Update(f.Box,f.Result[0],f.Flowers,f.Target);
+            splitSearch=breeding.Open && f.Result[0]=='E' && query!="";
+        } else breeding.Hide();
+#endif
         if(building) lastBuild=DateTime.UtcNow;
         else if((DateTime.UtcNow-lastBuild).TotalMilliseconds>550 || (valid && f.Result[0]!='-')) query="";
         if(!valid || (f.Result.Length<=1 && !(building && query!=""))) {Hide();return;}
@@ -1305,7 +1398,7 @@ sealed class Overlay : NativeWindow, IDisposable {
         if(shop) hover=-1;
         bool single=only.Checked && !shop && !(building && query!="");
         if(single&&hover<0) {Hide();return;}
-        if(f.Result==last&&f.Box==lastBox&&f.View.Stretch==lastStretch&&f.View.TallBag==lastTallBag&&lastIndex==hover&&lastQuery==query) {
+        if(f.Result==last&&f.Box==lastBox&&f.View.Stretch==lastStretch&&f.View.TallBag==lastTallBag&&lastIndex==hover&&lastQuery==query&&lastSplit==splitSearch) {
             CheckLayer(false,typing);
             return;
         }
@@ -1325,12 +1418,12 @@ sealed class Overlay : NativeWindow, IDisposable {
             }
         }
         painted=items;
-        lastQuery=query;
+        lastQuery=query;lastSplit=splitSearch;
         var origin=Point.Empty;var pos=region.Location;var sz=region.Size;
         var blend=new Native.Blend{alpha=255,format=1};
         lock(surface) {
             // Always clear and repaint under this lock before publishing.
-            Paint.Render(surface,f.View,region,f.Result,hover,single,query);
+            Paint.Render(surface,f.View,region,f.Result,hover,single,query,splitSearch);
             if(!Native.UpdateLayeredWindow(Handle,IntPtr.Zero,ref pos,ref sz,surface.DC,ref origin,0,ref blend,2)) {
                 layerFailed=f.Target;Hide();return;
             }
@@ -1343,6 +1436,7 @@ sealed class Overlay : NativeWindow, IDisposable {
     public void Dispose() {
         timer.Stop();stop=true;
 #if PORTABLE
+        breeding.Dispose();
         if(startup!=null) startup.Dispose();
 #endif
         if(check!=null) check.Dispose();

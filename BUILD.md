@@ -55,7 +55,7 @@ if ((Get-FileHash -Algorithm SHA256 $pack).Hash -ne '80642a1c91049af6f9d3eb87cda
 在源码目录编译以下测试。给测试程序传入独立版目录和本地的基准画面，建议覆盖建设缩略、展开、植物、普通背包、种子背包和格连购买界面。测试会在内存中模拟不同布局，走实际的截取、识别、绘制和再次截取流程，核对名称、花色、坐标与悬停范围。测试使用独立的虚拟库存，未写入个人图鉴。模拟结果不能覆盖游戏在所有设备上的真实布局。
 
 ```powershell
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:LayoutTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-layout.exe" Labels.cs test_layouts.cs
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:LayoutTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-layout.exe" Labels.cs Breeding.cs test_layouts.cs
 & "$env:TEMP\PetitLabels-layout.exe" (Resolve-Path .\portable).Path .\compact.png .\expanded.png .\bag.png
 ```
 
@@ -64,8 +64,18 @@ if ((Get-FileHash -Algorithm SHA256 $pack).Hash -ne '80642a1c91049af6f9d3eb87cda
 普通的比例模拟不能覆盖游戏增加一排物品的布局。以下回归使用「种植及材料」的九行参考画面，第一个格子为 22 粒小麦种子，末格为 2 株丰硕茄子。测试检查不同大小下的物品名、数量、标签回读和鼠标位置。全屏尺寸回放也会验证顶端、侧栏和底部各自对齐的情况。参考画面只供本地测试，未收录在仓库中。
 
 ```powershell
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:TallBagTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-tall.exe" Labels.cs test_tall_bag.cs
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:TallBagTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-tall.exe" Labels.cs Breeding.cs test_tall_bag.cs
 & "$env:TEMP\PetitLabels-tall.exe" (Resolve-Path .\portable).Path .\bag-16x10.png
+```
+
+### 花卉杂交助手回归
+
+在源码目录使用独立版解释器。以下命令会离屏检查来源过滤、滚动边缘、耗尽补位、待确认与恢复、配对计数、按钮范围和颜色表。可给两个测试的运行命令分别追加三个本地样例路径。Python 测试依次为花卉缩略、植物展开、种子背包，C# 测试依次为种子背包、花卉缩略、植物展开。样例计数以开发截图为准。
+
+```powershell
+& ".\portable\python\python.exe" -B -I -X utf8 .\test_flower_scan.py
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:BreedingTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-pairs.exe" Labels.cs Breeding.cs test_breeding.cs
+& "$env:TEMP\PetitLabels-pairs.exe" (Resolve-Path .\portable).Path
 ```
 
 ### 托盘自检回归
@@ -73,7 +83,7 @@ if ((Get-FileHash -Algorithm SHA256 $pack).Hash -ne '80642a1c91049af6f9d3eb87cda
 在源码目录运行以下 PowerShell 命令。测试用模拟窗口状态检查提示、错误优先级和可复制的诊断摘要，并在 100% 到 300% 的七档缩放下离屏绘制启动通知，无需启动游戏。可在测试程序后追加 PNG 输出路径，检查自检窗口的示例布局。
 
 ```powershell
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:DiagnosticsTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-check.exe" Labels.cs test_diagnostics.cs
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /target:exe /platform:x64 /optimize+ /unsafe /define:PORTABLE /main:DiagnosticsTests /r:System.Drawing.dll /r:System.Windows.Forms.dll "/out:$env:TEMP\PetitLabels-check.exe" Labels.cs Breeding.cs test_diagnostics.cs
 & "$env:TEMP\PetitLabels-check.exe"
 ```
 
